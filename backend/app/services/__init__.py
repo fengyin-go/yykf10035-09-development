@@ -16,6 +16,7 @@ from app.services.trend_analysis import TrendAnalysisService
 from app.services.incident import IncidentService
 from app.services.shift_log import ShiftLogService
 from app.services.capacity import CapacityService
+from app.services.backup_switch import BackupSwitchService
 from app.services.data_sync import DataSyncService
 from app.services.notification import NotificationService
 from app.services.training import TrainingService
@@ -38,6 +39,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "incident": IncidentService(),
     "shift_log": ShiftLogService(),
     "capacity": CapacityService(),
+    "backup_switch": BackupSwitchService(),
     "data_sync": DataSyncService(),
     "notification": NotificationService(),
     "training": TrainingService(),

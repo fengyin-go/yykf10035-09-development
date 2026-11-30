@@ -74,8 +74,13 @@
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
         <label v-for="field in meta.fields" :key="field" class="create-field">
-          <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" required />
+          <span>{{ field }}<em v-if="!isOptional(field)" class="required-mark">*</em></span>
+          <input
+            v-model="createValues[field]"
+            :data-testid="`create-${field}`"
+            :type="isDateField(field) ? 'date' : 'text'"
+            :required="!isOptional(field)"
+          />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
@@ -115,14 +120,26 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
-const stats = computed(() => [
-  { label: meta.metrics[0], value: total.value },
-  { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
-  {
-    label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === meta.statuses[meta.statuses.length - 1]).length,
-  },
-])
+
+function isOptional(field: string): boolean {
+  return meta.createOptional?.includes(field) ?? false
+}
+
+function isDateField(field: string): boolean {
+  return field === '覆盖开始' || field === '覆盖结束'
+}
+const stats = computed(() => {
+  const pendingStatus = meta.statuses[1]
+  // 默认取末位状态；接替类模块末位是「已结束」，活动量改按「观测中」统计
+  const activeStatus = meta.key === 'backup_switch'
+    ? '观测中'
+    : meta.statuses[meta.statuses.length - 1]
+  return [
+    { label: meta.metrics[0], value: total.value },
+    { label: meta.metrics[1], value: rows.value.filter((row) => row.status === pendingStatus).length },
+    { label: meta.metrics[2], value: rows.value.filter((row) => row.status === activeStatus).length },
+  ]
+})
 const statusSummary = computed(() =>
   meta.statuses.map((status) => ({
     status,
@@ -154,7 +171,10 @@ async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
   try {
-    const result = await createEntry(meta.key, createValues.value)
+    const values = Object.fromEntries(
+      Object.entries(createValues.value).filter(([, value]) => String(value ?? '').trim() !== ''),
+    )
+    const result = await createEntry(meta.key, values)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
     await reload()
@@ -167,8 +187,20 @@ async function submitCreate() {
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  let remark: string | undefined
+  if (action === '终止接替') {
+    const reason = window.prompt('请填写接替单终止原因（已交接责任须留痕，不能无记录让回原设备）：')
+    if (reason === null) {
+      return
+    }
+    remark = reason
+    if (!remark.trim()) {
+      errorMessage.value = '终止接替必须填写终止原因'
+      return
+    }
+  }
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const result = await applyAction(meta.key, Number(row.id), action, remark)
     if (!result.ok) throw new Error(result.message)
     await reload()
   } catch (error) {

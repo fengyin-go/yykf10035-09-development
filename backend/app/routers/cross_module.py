@@ -2,10 +2,35 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
 from app.services import SERVICES
 
 router = APIRouter(prefix="/api/cross", tags=["跨模块操作"])
+
+
+class BackupSwitchSubmit(BaseModel):
+    station_code: str
+    equipment: str
+    coverage_start: str
+    coverage_end: str
+    operator: str
+    origin_equipment: str | None = None
+    reason: str | None = None
+    remark: str | None = None
+
+
+class BackupSwitchChange(BaseModel):
+    new_equipment: str
+    operator: str
+    reason: str
+    coverage_start: str | None = None
+    coverage_end: str | None = None
+
+
+class OrderTerminate(BaseModel):
+    reason: str
+    operator: str | None = None
 
 
 @router.post("/quality/batch-evaluate")
@@ -301,3 +326,105 @@ def get_active_notifications() -> dict:
     notif_svc = SERVICES["notification"]
     results = notif_svc.get_active_alerts()
     return {"ok": True, "count": len(results), "data": results}
+
+
+# ---------------- 备用观测接替：停测主站 → 备用设备接替 → 保养互斥审批 ----------------
+
+
+@router.post("/backup-switch/submit")
+def submit_backup_switch(payload: BackupSwitchSubmit) -> dict:
+    """值班员为停测主站提交备用观测接替单（仅授给本次停测站点与覆盖时段）。"""
+    switch_svc = SERVICES["backup_switch"]
+    values = {
+        "停测站点": payload.station_code,
+        "接替设备": payload.equipment,
+        "原观测设备": payload.origin_equipment or "",
+        "覆盖开始": payload.coverage_start,
+        "覆盖结束": payload.coverage_end,
+        "值班员": payload.operator,
+        "接替原因": payload.reason or "主站停测，备用设备接替观测",
+        "备注说明": payload.remark or "",
+    }
+    entry, missing = switch_svc.create_entry(values)
+    if entry is None:
+        raise HTTPException(status_code=409, detail="；".join(missing))
+    return {"ok": True, "message": f"接替单 {entry['接替单号']} 已提交，待启用", "entry": entry}
+
+
+@router.post("/backup-switch/{order_id}/enable")
+def enable_backup_switch(order_id: int) -> dict:
+    """启用接替：备用设备正式承担活动观测。"""
+    switch_svc = SERVICES["backup_switch"]
+    entry, message = switch_svc.run_action(order_id, "启用接替")
+    if entry is None:
+        raise HTTPException(status_code=409, detail=message)
+    return {"ok": True, "message": message, "entry": entry}
+
+
+@router.post("/backup-switch/{order_id}/terminate")
+def terminate_backup_switch(order_id: int, payload: OrderTerminate) -> dict:
+    """终止接替单并留存终止原因（已交接责任不允许无记录让回原设备）。"""
+    switch_svc = SERVICES["backup_switch"]
+    entry, message = switch_svc.run_action(order_id, "终止接替", payload.reason)
+    if entry is None:
+        raise HTTPException(status_code=409, detail=message)
+    return {"ok": True, "message": message, "entry": entry}
+
+
+@router.post("/backup-switch/{order_id}/change")
+def change_backup_equipment(order_id: int, payload: BackupSwitchChange) -> dict:
+    """接替对象变更（如 M2→M3）：原单终止留痕，同站点同时段改派新备用设备。"""
+    switch_svc = SERVICES["backup_switch"]
+    new_entry, message, old_entry = switch_svc.switch_backup(
+        order_id,
+        payload.new_equipment,
+        operator=payload.operator,
+        reason=payload.reason,
+        coverage_start=payload.coverage_start,
+        coverage_end=payload.coverage_end,
+    )
+    if new_entry is None:
+        raise HTTPException(status_code=409, detail=message)
+    return {
+        "ok": True,
+        "message": message,
+        "entry": new_entry,
+        "terminated_order": {
+            "接替单号": old_entry.get("接替单号"),
+            "接替设备": old_entry.get("接替设备"),
+            "status": old_entry.get("status"),
+            "终止原因": old_entry.get("终止原因"),
+        },
+    }
+
+
+@router.get("/backup-switch/equipment/{equipment}/observation-block")
+def equipment_observation_block(equipment: str) -> dict:
+    """设备运维审批保养前查询：该设备当前是否被活动观测接替占用。"""
+    switch_svc = SERVICES["backup_switch"]
+    blockers = switch_svc.equipment_observation_blockers(equipment)
+    return {
+        "ok": True,
+        "equipment": equipment,
+        "blocked": bool(blockers),
+        "blockers": blockers,
+        "maintenance_advice": "延期" if blockers else "可批准开工",
+    }
+
+
+@router.get("/backup-switch/station/{station_code}/assignment")
+def station_backup_assignment(station_code: str) -> dict:
+    """观测站点页面查询：当前承担观测的设备、活动接替单及原单终止原因。"""
+    switch_svc = SERVICES["backup_switch"]
+    result = switch_svc.station_assignment(station_code)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("message"))
+    return result
+
+
+@router.get("/capacity/maintenance-decisions")
+def maintenance_decisions(equipment_id: int | None = None) -> dict:
+    """设备保养审批留痕：批准开工与延期分别记录、可追溯。"""
+    capacity_svc = SERVICES["capacity"]
+    decisions = capacity_svc.list_maintenance_decisions(equipment_id)
+    return {"ok": True, "count": len(decisions), "decisions": decisions}
